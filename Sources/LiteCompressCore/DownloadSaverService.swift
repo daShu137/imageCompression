@@ -14,24 +14,28 @@ public struct DownloadSaverService: Sendable {
         return Self(directory: directory)
     }
 
-    public func destination(for asset: ImageAsset, index: Int = 0) -> URL {
+    /// 统一生成首次保存、冲突提示和编号副本的文件名，默认保留原扩展名大小写。
+    public func destination(for asset: ImageAsset, index: Int = 0, outputExtension: String? = nil) -> URL {
         let name = asset.originalFileName.replacingOccurrences(of: "/", with: "_")
         let number = index == 0 ? "" : "_\(index)"
-        return directory.appendingPathComponent("\(name)_compression\(number).\(asset.originalExtension)")
+        let suffix = outputExtension ?? asset.originalExtension
+        return directory.appendingPathComponent("\(name)_compression\(number).\(suffix)")
     }
 
     /// 原子创建新文件。若名称在检查与写入之间被占用，则返回 nil 交给调用方处理冲突。
-    public func saveNew(_ data: Data, for asset: ImageAsset) throws -> URL? {
-        let url = destination(for: asset)
+    public func saveNew(_ data: Data, for asset: ImageAsset, outputExtension: String? = nil) throws -> URL? {
+        let url = destination(for: asset, outputExtension: outputExtension)
         if FileManager.default.fileExists(atPath: url.path) { return nil }
         return try withTemporaryFile(data) { try install($0, at: url) ? url : nil }
     }
 
-    public func resolve(_ choice: DownloadChoice, data: Data, asset: ImageAsset) throws -> URL? {
+    /// 覆盖和保留两者均沿用首次尝试保存时使用的扩展名。
+    public func resolve(_ choice: DownloadChoice, data: Data, asset: ImageAsset,
+                        outputExtension: String? = nil) throws -> URL? {
         switch choice {
         case .cancel: return nil
         case .replace:
-            let url = destination(for: asset)
+            let url = destination(for: asset, outputExtension: outputExtension)
             if FileManager.default.fileExists(atPath: url.path) {
                 let properties = try url.resourceValues(forKeys: [.isUserImmutableKey, .isWritableKey])
                 guard properties.isUserImmutable != true, properties.isWritable != false else {
@@ -43,7 +47,7 @@ public struct DownloadSaverService: Sendable {
         case .keepBoth:
             return try withTemporaryFile(data) { temporary in
                 for index in 1..<Int.max {
-                    let url = destination(for: asset, index: index)
+                    let url = destination(for: asset, index: index, outputExtension: outputExtension)
                     if try install(temporary, at: url) { return url }
                 }
                 throw CocoaError(.fileWriteFileExists)

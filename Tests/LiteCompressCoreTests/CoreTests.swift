@@ -5,16 +5,18 @@ import Testing
 @testable import LiteCompressCore
 
 struct CoreTests {
-    /// 固定随机种子的多色图，混合平滑区域和纹理，透明版额外包含三种 Alpha 区域。
+    /// 固定随机种子的多色图。可构造三种 Alpha 区域，也可仅调整末尾一个像素的 Alpha。
     private func fixture(width: Int = 640, height: Int = 440, alpha: Bool = false,
-                         space: CGColorSpace = CGColorSpace(name: CGColorSpace.sRGB)!) -> CGImage {
+                         space: CGColorSpace = CGColorSpace(name: CGColorSpace.sRGB)!,
+                         lastPixelAlpha: UInt8? = nil) -> CGImage {
         var state: UInt32 = 72
         var bytes = Data(capacity: width * height * 4)
         for y in 0..<height {
             for x in 0..<width {
                 state = 1664525 &* state &+ 1013904223
                 let noise = Int(state >> 26)
-                let opacity = alpha && x < width / 4 ? (y < height / 2 ? 0 : 130) : 255
+                var opacity = alpha && x < width / 4 ? (y < height / 2 ? 0 : 130) : 255
+                if let lastPixelAlpha, x == width - 1, y == height - 1 { opacity = Int(lastPixelAlpha) }
                 for value in [(x / 2 + noise) % 256, (y + noise) % 256, (x + y * 2 + noise) % 256] {
                     bytes.append(UInt8(value * opacity / 255))
                 }
@@ -23,8 +25,9 @@ struct CoreTests {
         }
         return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
                        bytesPerRow: width * 4, space: space,
-                       bitmapInfo: CGBitmapInfo(rawValue: alpha ? CGImageAlphaInfo.premultipliedLast.rawValue :
-                                                    CGImageAlphaInfo.noneSkipLast.rawValue),
+                       bitmapInfo: CGBitmapInfo(rawValue: alpha || lastPixelAlpha != nil
+                                                ? CGImageAlphaInfo.premultipliedLast.rawValue
+                                                : CGImageAlphaInfo.noneSkipLast.rawValue),
                        provider: CGDataProvider(data: bytes as CFData)!, decode: nil,
                        shouldInterpolate: false, intent: .defaultIntent)!
     }
@@ -197,5 +200,102 @@ struct CoreTests {
         let clipboard = try ImageLoaderService.clipboard(asset.originalData, date: Date(timeIntervalSince1970: 1_700_000_000))
         #expect(saver.destination(for: clipboard).lastPathComponent.range(
             of: #"^clipboard_\d{8}_\d{6}_compression\.png$"#, options: .regularExpression) != nil)
+    }
+
+    @Test func testPNGTransparentPixelDetection() throws {
+        let rgb = try nativeAsset(.png, suffix: "PNG")
+        #expect(!rgb.normalizedCGImage.hasAlpha)
+        #expect(!rgb.hasTransparentPixels)
+
+        // 每种透明度独立导入，确保一个完全透明或半透明像素都足以阻止转换。
+        for alpha: UInt8 in [255, 0, 130] {
+            let image = fixture(width: 16, height: 12, lastPixelAlpha: alpha)
+            let data = try ImageLoaderService.encodeImageIO(image, type: .png)
+            let png = try ImageLoaderService.load(data, named: "透明度", extension: "PNG")
+            #expect(png.normalizedCGImage.hasAlpha)
+            #expect(png.hasTransparentPixels == (alpha < 255))
+        }
+
+        // 16 位 Alpha 只差一个单位也属于透明，不能按 8 位舍入后的值判断。
+        let space = try #require(CGColorSpace(name: CGColorSpace.sRGB))
+        let bitmapInfo = CGBitmapInfo.byteOrder16Little.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+        for alpha: UInt16 in [65535, 65534] {
+            let pixels: [UInt16] = [0, 0, 0, 65535, 0, 0, 0, alpha]
+            let bytes = pixels.withUnsafeBytes { Data($0) }
+            let provider = try #require(CGDataProvider(data: bytes as CFData))
+            let image = try #require(CGImage(width: 2, height: 1, bitsPerComponent: 16, bitsPerPixel: 64,
+                                            bytesPerRow: 16, space: space, bitmapInfo: CGBitmapInfo(rawValue: bitmapInfo),
+                                            provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent))
+            let data = try ImageLoaderService.encodeImageIO(image, type: .png)
+            let png = try ImageLoaderService.load(data, named: "高位深", extension: "png")
+            #expect(png.normalizedCGImage.bitsPerComponent == 16)
+            #expect(png.hasTransparentPixels == (alpha < 65535))
+        }
+    }
+
+    @Test func testOpaquePNGToJPEGTargetAndFallback() throws {
+        let space = try #require(CGColorSpace(name: CGColorSpace.displayP3))
+        let image = fixture(space: space, lastPixelAlpha: 255)
+        let data = try ImageLoaderService.encodeImageIO(image, type: .png)
+        let png = try ImageLoaderService.load(data, named: "多色", extension: "PNG")
+        #expect(png.normalizedCGImage.hasAlpha)
+        #expect(!png.hasTransparentPixels)
+
+        let jpeg = try CompressionEngine.compress(png, mode: .targetSize(targetKB: 50), outputFormat: .jpeg)
+        #expect(jpeg.status == .ready)
+        #expect(jpeg.byteCount <= 50 * 1024)
+        #expect(jpeg.outputFormat == .jpeg)
+        #expect(Array(jpeg.data.prefix(3)) == [0xff, 0xd8, 0xff])
+        #expect(!jpeg.previewImage.hasAlpha)
+        #expect(jpeg.previewImage.colorSpace?.copyICCData() == png.normalizedCGImage.colorSpace?.copyICCData())
+        assertDimensions(jpeg, png)
+
+        // 极小目标比较两种格式在原分辨率下的极限结果。
+        let pngLimit = try CompressionEngine.compress(png, mode: .targetSize(targetKB: 1))
+        let jpegLimit = try CompressionEngine.compress(png, mode: .targetSize(targetKB: 1), outputFormat: .jpeg)
+        #expect(pngLimit.status == .targetUnreachable)
+        #expect(pngLimit.outputFormat == .png)
+        #expect(jpegLimit.status == .targetUnreachable)
+        #expect(jpegLimit.outputFormat == .jpeg)
+        #expect(jpegLimit.byteCount < pngLimit.byteCount / 2)
+        assertDimensions(jpegLimit, png)
+
+        let reused = try CompressionEngine.compress(png, mode: .targetSize(targetKB: 51200), outputFormat: .jpeg)
+        #expect(reused.status == .alreadyUnderTarget)
+        #expect(reused.outputFormat == .png)
+        #expect(reused.data == data)
+
+        let transparent = try nativeAsset(.png, suffix: "PNG", alpha: true)
+        #expect(throws: ImageError.encoding) {
+            try CompressionEngine.compress(transparent, mode: .targetSize(targetKB: 50), outputFormat: .jpeg)
+        }
+        #expect(throws: ImageError.encoding) {
+            try CompressionEngine.compress(png, mode: .targetSize(targetKB: 50), outputFormat: .webp)
+        }
+    }
+
+    @Test func testDownloadsOutputExtensionOverride() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let saver = DownloadSaverService(directory: directory)
+        let png = try nativeAsset(.png, suffix: "PnG")
+        let jpgData = Data([0xff, 0xd8, 0xff])
+
+        // 默认 PNG 文件和确认转换后的 JPG 各自使用对应的名称处理重名。
+        let original = try #require(try saver.saveNew(png.originalData, for: png))
+        #expect(original.lastPathComponent == "demo.v2_compression.PnG")
+        let jpg = try #require(try saver.saveNew(jpgData, for: png, outputExtension: "jpg"))
+        #expect(jpg.lastPathComponent == "demo.v2_compression.jpg")
+        #expect(saver.destination(for: png, outputExtension: "jpg") == jpg)
+        #expect(try saver.saveNew(jpgData, for: png, outputExtension: "jpg") == nil)
+        for index in 1...2 {
+            let other = try #require(try saver.resolve(.keepBoth, data: jpgData, asset: png, outputExtension: "jpg"))
+            #expect(other.lastPathComponent == "demo.v2_compression_\(index).jpg")
+        }
+        let replacement = Data([0xff, 0xd8, 0xff, 0xd9])
+        #expect(try saver.resolve(.replace, data: replacement, asset: png, outputExtension: "jpg") == jpg)
+        #expect(try Data(contentsOf: jpg) == replacement)
+        #expect(try Data(contentsOf: original) == png.originalData)
     }
 }

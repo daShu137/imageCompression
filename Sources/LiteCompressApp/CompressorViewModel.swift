@@ -24,7 +24,11 @@ final class CompressorViewModel {
     private var compressedOverview: CGImage?
     private(set) var phase = Phase.empty
     private(set) var importError: String?
-    private(set) var notice: String?
+    private var importNotice: String?
+    private var conversionNotice: String?
+    // 记录本任务挂载的 Sheet，参数变化或换图时可以关闭它。
+    private var conversionSheet: NSWindow?
+    @ObservationIgnored private var compressionGeneration = 0
     @ObservationIgnored private var compressionTask: Task<Void, Never>?
     @ObservationIgnored private var importTask: Task<Void, Never>?
     @ObservationIgnored private var toastTask: Task<Void, Never>?
@@ -32,8 +36,14 @@ final class CompressorViewModel {
 
     var target: Int? { Int(targetText).flatMap { (1...51200).contains($0) ? $0 : nil } }
     var validParameters: Bool { mode == .quality || target != nil }
-    var canSave: Bool { phase == .ready && result != nil && validParameters }
+    var notice: String? { conversionNotice ?? importNotice }
+    var canSave: Bool { phase == .ready && result != nil && validParameters && conversionSheet == nil }
     var saving: Bool { phase == .saving || phase == .conflictPrompt || phase == .writing }
+    /// 只有实际采用跨格式结果时，才覆盖下载文件的扩展名。
+    var outputExtension: String? {
+        guard let asset, let result, result.outputFormat != asset.format else { return nil }
+        return "jpg"
+    }
     private var displayingOriginal: Bool { keyboardPeek || mousePeek || preview == .original }
 
     func imageForDisplay(useOverview: Bool) -> CGImage? {
@@ -106,9 +116,10 @@ final class CompressorViewModel {
     private func beginImport(multiple: Bool = false, operation: @escaping @MainActor () async throws -> ImageAsset) {
         guard !saving else { return }
         importTask?.cancel()
-        compressionTask?.cancel()
+        cancelCompression()
         importError = nil
-        notice = nil
+        importNotice = nil
+        conversionNotice = nil
         keyboardPeek = false
         mousePeek = false
         phase = .loading
@@ -123,7 +134,7 @@ final class CompressorViewModel {
                 compressedOverview = nil
                 result = nil
                 preview = .original
-                if multiple { notice = "当前为单张模式，已加载第一张支持的图片" }
+                if multiple { importNotice = "当前为单张模式，已加载第一张支持的图片" }
                 phase = .ready
                 recompress()
             } catch {
@@ -147,13 +158,16 @@ final class CompressorViewModel {
 
     /// 参数一变即取消旧任务。只有当前任务完成后才发布结果，防止旧结果覆盖。
     func recompress(debounce: Bool = false) {
-        compressionTask?.cancel()
+        cancelCompression()
         guard phase != .loading, !saving, let asset else { return }
         result = nil
         compressedOverview = nil
+        conversionNotice = nil
         preview = .original
         guard validParameters else { phase = .ready; return }
-        let config = mode == .quality ? CompressionMode.quality(quality) : .targetSize(targetKB: target ?? 50)
+        let targetKB = mode == .target ? target : nil
+        let config = targetKB.map { CompressionMode.targetSize(targetKB: $0) } ?? .quality(quality)
+        let generation = compressionGeneration
         phase = .compressing
         compressionTask = Task { [weak self] in
             do {
@@ -164,23 +178,83 @@ final class CompressorViewModel {
                         ? nil : Self.overview(output.previewImage)
                     return (output, overview)
                 }
-                try Task.checkCancellation()
-                guard let self else { return }
-                result = output
-                compressedOverview = output.status == .alreadyUnderTarget || output.status == .noFurtherReduction
-                    ? originalOverview : overview
-                preview = .compressed
-                phase = .ready
+                guard let self, isCurrent(generation, assetID: asset.id) else { return }
+                publish(output, overview: overview)
+                // 先展示 PNG 的最小结果，再询问用户是否为本次目标尝试转成 JPG。
+                if let targetKB, mode == .target, target == targetKB, asset.format == .png,
+                   !asset.hasTransparentPixels, output.status == .targetUnreachable {
+                    try await offerJPEG(for: asset, targetKB: targetKB, png: output, generation: generation)
+                }
             } catch {
-                guard !Task.isCancelled, let self else { return }
-                importError = error.localizedDescription
+                guard let self, isCurrent(generation, assetID: asset.id) else { return }
+                if result != nil {
+                    conversionNotice = "无法在原尺寸下转为 JPG，已保留 PNG 最小结果"
+                } else {
+                    importError = error.localizedDescription
+                }
                 phase = .ready
             }
         }
     }
 
+    /// 结束旧任务及其确认框，后续压缩仍从原图格式开始。
+    private func cancelCompression() {
+        compressionGeneration += 1
+        compressionTask?.cancel()
+        if let sheet = conversionSheet {
+            conversionSheet = nil
+            sheet.sheetParent?.endSheet(sheet, returnCode: .cancel)
+        }
+    }
+
+    private func isCurrent(_ generation: Int, assetID: UUID) -> Bool {
+        !Task.isCancelled && compressionGeneration == generation && asset?.id == assetID
+    }
+
+    private func publish(_ output: CompressionResult, overview: CGImage?) {
+        result = output
+        compressedOverview = output.status == .alreadyUnderTarget || output.status == .noFurtherReduction
+            ? originalOverview : overview
+        preview = .compressed
+        phase = .ready
+    }
+
+    /// 等待用户确认和后台编码期间，PNG 结果继续用于预览。
+    private func offerJPEG(for asset: ImageAsset, targetKB: Int, png: CompressionResult,
+                           generation: Int) async throws {
+        guard isCurrent(generation, assetID: asset.id), mode == .target, target == targetKB, !saving, let window,
+              window.attachedSheet == nil else { return }
+        let alert = NSAlert()
+        alert.messageText = "PNG 无法压缩至 \(targetKB) KB"
+        alert.informativeText = "原分辨率下直接压缩 PNG 最小为 \(byteLabel(png.byteCount))。是否转为 JPG 以进一步减小体积？下载时将保存为 .jpg 文件。"
+        alert.addButton(withTitle: "转为 JPG")
+        alert.addButton(withTitle: "保留 PNG").keyEquivalent = "\u{1B}"
+        let sheet = alert.window
+        conversionSheet = sheet
+        let response = await alert.beginSheetModal(for: window)
+        // 旧 Sheet 的回调只能清除自己的状态，不能解锁新一轮的保存。
+        if conversionSheet === sheet { conversionSheet = nil }
+        guard isCurrent(generation, assetID: asset.id), mode == .target, target == targetKB,
+              response == .alertFirstButtonReturn else { return }
+
+        phase = .compressing
+        let (jpeg, overview) = try await Self.background {
+            let jpeg = try CompressionEngine.compress(asset, mode: .targetSize(targetKB: targetKB), outputFormat: .jpeg)
+            return (jpeg, jpeg.byteCount < png.byteCount ? Self.overview(jpeg.previewImage) : nil)
+        }
+        guard isCurrent(generation, assetID: asset.id), mode == .target, target == targetKB else { return }
+        if jpeg.byteCount < png.byteCount {
+            publish(jpeg, overview: overview)
+        } else {
+            conversionNotice = "转为 JPG 未能进一步减小体积，已保留 PNG 最小结果"
+            phase = .ready
+        }
+    }
+
     func save() {
         guard canSave, let asset, let result else { return }
+        // 捕获当前输出扩展名，确保首次保存和冲突处理使用同一个文件名。
+        let outputExtension = self.outputExtension
         phase = .saving
         Task {
             defer { phase = .ready }
@@ -189,14 +263,18 @@ final class CompressorViewModel {
                 let saver = try DownloadSaverService.downloads()
                 let url: URL?
                 phase = .writing
-                if let fresh = try await Self.background({ try saver.saveNew(result.data, for: asset) }) {
+                if let fresh = try await Self.background({
+                    try saver.saveNew(result.data, for: asset, outputExtension: outputExtension)
+                }) {
                     url = fresh
                 } else {
                     phase = .conflictPrompt
-                    let choice = await conflict(for: saver.destination(for: asset))
+                    let choice = await conflict(for: saver.destination(for: asset, outputExtension: outputExtension))
                     replacing = choice == .replace
                     phase = .writing
-                    url = try await Self.background { try saver.resolve(choice, data: result.data, asset: asset) }
+                    url = try await Self.background {
+                        try saver.resolve(choice, data: result.data, asset: asset, outputExtension: outputExtension)
+                    }
                 }
                 if let url { showToast(url) }
             } catch {

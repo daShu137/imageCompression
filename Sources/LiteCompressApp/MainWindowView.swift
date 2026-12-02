@@ -104,7 +104,9 @@ private struct ControlPanelView: View {
                     else { qualityControls }
                     Divider().padding(.vertical, 2)
                     Text("图片信息").font(.headline)
-                    statistic("格式", asset.format.label)
+                    // 格式行跟随实际结果，预览原图时仍保留对输出格式的说明。
+                    let converted = model.result?.outputFormat == .jpeg && asset.format == .png
+                    statistic("格式", converted ? "PNG → JPEG" : asset.format.label)
                     statistic("分辨率", "\(asset.pixelWidth) × \(asset.pixelHeight) px")
                     statistic("原大小", byteLabel(asset.originalByteCount))
                     statistic("压缩后", model.result.map { byteLabel($0.byteCount) } ?? "—")
@@ -195,6 +197,9 @@ private struct ControlPanelView: View {
     private func statusText(_ result: CompressionResult) -> (text: String, icon: String, tint: Color)? {
         switch result.status {
         case .ready:
+            if result.outputFormat == .jpeg && asset.format == .png {
+                return ("已转为 JPG 并达标", "checkmark.circle", .green)
+            }
             return model.mode == .target ? ("已达标", "checkmark.circle", .green) : nil
         case .alreadyUnderTarget:
             return ("原图已满足目标", "info.circle", .blue)
@@ -233,13 +238,14 @@ private struct PreviewCanvasView: View {
             .frame(width: 190)
             .disabled(model.result == nil)
             .padding(9)
-            if let status = model.result?.status {
-                switch status {
+            if let result = model.result {
+                switch result.status {
                 case .alreadyUnderTarget:
                     banner("原图（\(byteLabel(asset.originalByteCount))）已满足目标大小 \(model.target ?? 0) KB，无需二次压缩",
                            icon: "info.circle", tint: .blue)
                 case .targetUnreachable:
-                    banner("原分辨率下已压缩至极限 \(byteLabel(model.result?.byteCount ?? 0))，无法达到 \(model.target ?? 0) KB",
+                    let action = result.outputFormat == .jpeg && asset.format == .png ? "已转为 JPG 压缩" : "已压缩"
+                    banner("原分辨率下\(action)至极限 \(byteLabel(result.byteCount))，无法达到 \(model.target ?? 0) KB",
                            icon: "exclamationmark.triangle", tint: .yellow)
                 case .noFurtherReduction:
                     banner("原图已足够精简，当前档位未进一步减小体积", icon: "info.circle", tint: .blue)
@@ -384,7 +390,8 @@ private func banner(_ text: String, icon: String, tint: Color) -> some View {
         .accessibilityAddTraits(.updatesFrequently)
 }
 
-private func byteLabel(_ bytes: Int) -> String {
+/// 预览、图片信息和确认框统一显示文件大小。
+func byteLabel(_ bytes: Int) -> String {
     let number = Double(bytes)
     if bytes >= 1024 * 1024 { return "\((number / 1_048_576).formatted(.number.precision(.fractionLength(2)))) MB" }
     return "\((number / 1024).formatted(.number.precision(.fractionLength(1)))) KB"

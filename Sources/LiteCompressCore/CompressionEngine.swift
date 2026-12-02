@@ -38,6 +38,8 @@ public enum CompressionStatus: Sendable {
 public struct CompressionResult: Sendable {
     public let data: Data
     public let previewImage: CGImage
+    /// 结果字节的实际格式，复用原图时记录原始格式。
+    public let outputFormat: ImageFormat
     public let status: CompressionStatus
     public let appliedQualitySummary: String
     public let elapsedMs: Int
@@ -71,16 +73,24 @@ public enum CompressionEngine {
     }
 
     /// 缓存同一轮搜索使用的像素，逐轮检查取消，最终只解码被选中的产物。
-    public static func compress(_ asset: ImageAsset, mode: CompressionMode) throws -> CompressionResult {
+    public static func compress(_ asset: ImageAsset, mode: CompressionMode,
+                                outputFormat: ImageFormat? = nil) throws -> CompressionResult {
+        let targetFormat = outputFormat ?? asset.format
+        // 唯一允许的跨格式路径是不含透明像素的 PNG 转 JPEG。
+        guard targetFormat == asset.format ||
+                (asset.format == .png && targetFormat == .jpeg && !asset.hasTransparentPixels) else {
+            throw ImageError.encoding
+        }
         let start = DispatchTime.now().uptimeNanoseconds
         func result(_ candidate: Candidate?, _ status: CompressionStatus) throws -> CompressionResult {
             try Task.checkCancellation()
-            let preview = try candidate.map { try ImageLoaderService.decode($0.data, format: asset.format) }
+            let preview = try candidate.map { try ImageLoaderService.decode($0.data, format: targetFormat) }
                 ?? asset.normalizedCGImage
             guard preview.width == asset.pixelWidth, preview.height == asset.pixelHeight else {
                 throw ImageError.encoding
             }
             return CompressionResult(data: candidate?.data ?? asset.originalData, previewImage: preview,
+                                     outputFormat: candidate == nil ? asset.format : targetFormat,
                                      status: status, appliedQualitySummary: candidate?.summary ?? "原图",
                                      elapsedMs: Int((DispatchTime.now().uptimeNanoseconds - start) / 1_000_000))
         }
@@ -94,12 +104,14 @@ public enum CompressionEngine {
         case .quality: target = nil
         }
 
-        let image = asset.normalizedCGImage
-        let raster = try (asset.format == .png || asset.format == .webp) ? PixelRaster(image) : nil
+        // JPEG 质量搜索的各轮共用同一张无 Alpha 原尺寸图，避免反复绘制。
+        let image = try targetFormat == .jpeg
+            ? ImageLoaderService.jpegSource(asset.normalizedCGImage) : asset.normalizedCGImage
+        let raster = try (targetFormat == .png || targetFormat == .webp) ? PixelRaster(image) : nil
         func encode(_ quality: Double, _ palette: PaletteSetting? = nil) throws -> Candidate {
             try Task.checkCancellation()
             let data: Data
-            switch asset.format {
+            switch targetFormat {
             case .png:
                 guard let raster, let palette else { throw ImageError.encoding }
                 data = try raster.png(palette)
@@ -107,13 +119,13 @@ public enum CompressionEngine {
                 guard let raster else { throw ImageError.encoding }
                 data = try raster.webp(quality)
             case .jpeg, .heic:
-                data = try ImageLoaderService.encodeImageIO(image, type: asset.format.type, quality: quality)
+                data = try ImageLoaderService.encodeImageIO(image, type: targetFormat.type, quality: quality)
             }
             return Candidate(data: data, summary: palette?.label ?? "\(Int((quality * 100).rounded()))% 编码质量")
         }
 
         if case .quality(let preset) = mode {
-            let candidate = try encode(preset.quality, asset.format == .png ? preset.palette : nil)
+            let candidate = try encode(preset.quality, targetFormat == .png ? preset.palette : nil)
             return candidate.data.count >= asset.originalByteCount
                 ? try result(nil, .noFurtherReduction) : try result(candidate, .ready)
         }
@@ -127,7 +139,7 @@ public enum CompressionEngine {
             return false
         }
 
-        if asset.format == .png {
+        if targetFormat == .png {
             var low = 0, high = pngSteps.count - 1
             while low <= high {
                 let middle = (low + high) / 2
@@ -151,7 +163,7 @@ public enum CompressionEngine {
             }
         }
         if let best { return try result(best, .ready) }
-        if asset.format == .png, let smallest, smallest.data.count >= asset.originalByteCount {
+        if targetFormat == .png, let smallest, smallest.data.count >= asset.originalByteCount {
             return try result(nil, .targetUnreachable)
         }
         return try result(smallest, .targetUnreachable)
